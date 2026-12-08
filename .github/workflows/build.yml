@@ -1,0 +1,780 @@
+name: Build Jarvis
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create project files
+        run: |
+          cat > settings.gradle.kts <<'JARVIS_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "Jarvis"
+          include(":app")
+          JARVIS_EOF
+          cat > build.gradle.kts <<'JARVIS_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          JARVIS_EOF
+          cat > gradle.properties <<'JARVIS_EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          JARVIS_EOF
+          mkdir -p app
+          cat > app/build.gradle.kts <<'JARVIS_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.jarvis.assistant"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.jarvis.assistant"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("ai.picovoice:porcupine-android:3.+")
+          }
+          JARVIS_EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'JARVIS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.speech.RecognitionService" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.TTS_SERVICE" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:label="Джарвис"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".JarvisService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
+              </application>
+          </manifest>
+          JARVIS_EOF
+          mkdir -p app/src/main/java/com/jarvis/assistant
+          cat > app/src/main/java/com/jarvis/assistant/MainActivity.kt <<'JARVIS_EOF'
+          package com.jarvis.assistant
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.PowerManager
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private lateinit var prefs: SharedPreferences
+              private lateinit var info: TextView
+              private lateinit var claudeKey: EditText
+              private lateinit var pvKey: EditText
+              private lateinit var model: EditText
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  prefs = getSharedPreferences("jarvis", MODE_PRIVATE)
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(48, 96, 48, 64)
+                  root.setBackgroundColor(Color.parseColor("#0B1220"))
+
+                  root.addView(label("ДЖАРВИС", 30f, "#7CE0FF"))
+                  info = label("", 15f, "#FFFFFF")
+                  root.addView(info)
+
+                  root.addView(label("Ключ Anthropic (console.anthropic.com):", 14f, "#9AA7BD"))
+                  claudeKey = field(prefs.getString("claude", "") ?: "", "sk-ant-...")
+                  root.addView(claudeKey)
+
+                  root.addView(label("Ключ Picovoice (console.picovoice.ai, бесплатно):", 14f, "#9AA7BD"))
+                  pvKey = field(prefs.getString("pv", "") ?: "", "ключ Picovoice")
+                  root.addView(pvKey)
+
+                  root.addView(label("Модель:", 14f, "#9AA7BD"))
+                  model = field(prefs.getString("model", "") ?: "", "claude-sonnet-5-5")
+                  root.addView(model)
+
+                  root.addView(button("1. Разрешить микрофон и уведомления") {
+                      val list = arrayListOf(Manifest.permission.RECORD_AUDIO)
+                      if (Build.VERSION.SDK_INT >= 33) list.add(Manifest.permission.POST_NOTIFICATIONS)
+                      requestPermissions(list.toTypedArray(), 1)
+                  })
+                  root.addView(button("2. Разрешить поверх других окон") {
+                      startActivity(
+                          Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                      )
+                  })
+                  root.addView(button("3. Не усыплять приложение (батарея)") {
+                      try {
+                          startActivity(
+                              Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
+                          )
+                      } catch (e: Exception) {
+                          Toast.makeText(this, "Открой настройки батареи вручную", Toast.LENGTH_LONG).show()
+                      }
+                  })
+                  root.addView(button("ЗАПУСТИТЬ ДЖАРВИСА") { startJarvis() })
+                  root.addView(button("Остановить") {
+                      stopService(Intent(this, JarvisService::class.java))
+                      Toast.makeText(this, "Джарвис остановлен", Toast.LENGTH_SHORT).show()
+                  })
+
+                  val scroll = ScrollView(this)
+                  scroll.setBackgroundColor(Color.parseColor("#0B1220"))
+                  scroll.addView(root)
+                  setContentView(scroll)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  save()
+              }
+
+              private fun save() {
+                  prefs.edit()
+                      .putString("claude", claudeKey.text.toString().trim())
+                      .putString("pv", pvKey.text.toString().trim())
+                      .putString("model", model.text.toString().trim())
+                      .apply()
+              }
+
+              private fun refresh() {
+                  val mic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                  val overlay = Settings.canDrawOverlays(this)
+                  val pm = getSystemService(POWER_SERVICE) as PowerManager
+                  val battery = pm.isIgnoringBatteryOptimizations(packageName)
+                  info.text = "Микрофон: " + mark(mic) +
+                      "\nПоверх окон: " + mark(overlay) +
+                      "\nБатарея без ограничений: " + mark(battery) + "\n"
+              }
+
+              private fun mark(ok: Boolean): String = if (ok) "✓" else "✗"
+
+              private fun startJarvis() {
+                  save()
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      Toast.makeText(this, "Сначала нажми кнопку 1", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  if (claudeKey.text.isBlank() || pvKey.text.isBlank()) {
+                      Toast.makeText(this, "Вставь оба ключа", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  startForegroundService(Intent(this, JarvisService::class.java))
+                  Toast.makeText(this, "Джарвис запущен. Скажи: Джарвис", Toast.LENGTH_LONG).show()
+              }
+
+              private fun label(t: String, size: Float, color: String): TextView {
+                  val v = TextView(this)
+                  v.text = t
+                  v.textSize = size
+                  v.setTextColor(Color.parseColor(color))
+                  v.setPadding(0, 24, 0, 8)
+                  return v
+              }
+
+              private fun field(value: String, hint: String): EditText {
+                  val e = EditText(this)
+                  e.setText(value)
+                  e.hint = hint
+                  e.setSingleLine(true)
+                  e.setTextColor(Color.WHITE)
+                  e.setHintTextColor(Color.parseColor("#5C6A82"))
+                  return e
+              }
+
+              private fun button(t: String, onClick: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = t
+                  b.setOnClickListener { onClick() }
+                  return b
+              }
+          }
+          JARVIS_EOF
+          mkdir -p app/src/main/java/com/jarvis/assistant
+          cat > app/src/main/java/com/jarvis/assistant/JarvisService.kt <<'JARVIS_EOF'
+          package com.jarvis.assistant
+
+          import ai.picovoice.porcupine.Porcupine
+          import ai.picovoice.porcupine.PorcupineManager
+          import ai.picovoice.porcupine.PorcupineManagerCallback
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.Icon
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.PowerManager
+          import android.provider.Settings
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.Toast
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import java.util.concurrent.Callable
+          import java.util.concurrent.FutureTask
+
+          class JarvisService : Service() {
+
+              private val main = Handler(Looper.getMainLooper())
+              private lateinit var prefs: SharedPreferences
+              private var wake: PorcupineManager? = null
+              private var recognizer: SpeechRecognizer? = null
+              private var tts: TextToSpeech? = null
+              private var ttsReady = false
+              private var wakeLock: PowerManager.WakeLock? = null
+              private var busy = false
+              private var started = false
+              private var apps: Map<String, String> = emptyMap()
+              private val history = ArrayList<Pair<String, String>>()
+              private val safety = Runnable { if (busy) finishCycle() }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  prefs = getSharedPreferences("jarvis", MODE_PRIVATE)
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == "STOP") {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  startInForeground("Запускаюсь...")
+                  if (!started) {
+                      started = true
+                      setup()
+                  }
+                  return START_STICKY
+              }
+
+              override fun onDestroy() {
+                  try {
+                      wake?.stop()
+                      wake?.delete()
+                  } catch (e: Exception) {
+                  }
+                  recognizer?.destroy()
+                  tts?.shutdown()
+                  wakeLock?.let { if (it.isHeld) it.release() }
+                  super.onDestroy()
+              }
+
+              // ---------- запуск ----------
+
+              private fun startInForeground(text: String) {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel("jarvis", "Джарвис", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  nm.createNotificationChannel(
+                      NotificationChannel("jarvis_open", "Открытие приложений", NotificationManager.IMPORTANCE_HIGH)
+                  )
+                  val n = note(text)
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  } else {
+                      startForeground(1, n)
+                  }
+              }
+
+              private fun note(text: String): Notification {
+                  val stop = PendingIntent.getService(
+                      this, 0,
+                      Intent(this, JarvisService::class.java).setAction("STOP"),
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+                  val open = PendingIntent.getActivity(
+                      this, 1, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+                  )
+                  return Notification.Builder(this, "jarvis")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentTitle("Джарвис")
+                      .setContentText(text)
+                      .setContentIntent(open)
+                      .setOngoing(true)
+                      .addAction(
+                          Notification.Action.Builder(
+                              Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                              "Стоп",
+                              stop
+                          ).build()
+                      )
+                      .build()
+              }
+
+              private fun setStatus(t: String) {
+                  getSystemService(NotificationManager::class.java).notify(1, note(t.take(120)))
+              }
+
+              private fun setup() {
+                  loadApps()
+                  wakeLock = (getSystemService(POWER_SERVICE) as PowerManager)
+                      .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:wake")
+                  wakeLock?.acquire()
+
+                  tts = TextToSpeech(this) { status ->
+                      if (status == TextToSpeech.SUCCESS) {
+                          tts?.setLanguage(Locale.forLanguageTag("ru-RU"))
+                          tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                              override fun onStart(utteranceId: String?) {}
+                              override fun onDone(utteranceId: String?) {
+                                  main.post { finishCycle() }
+                              }
+
+                              @Deprecated("Deprecated in Java")
+                              override fun onError(utteranceId: String?) {
+                                  main.post { finishCycle() }
+                              }
+                          })
+                          ttsReady = true
+                      }
+                  }
+                  startWake()
+              }
+
+              private fun loadApps() {
+                  val pm = packageManager
+                  val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  val m = HashMap<String, String>()
+                  for (ri in pm.queryIntentActivities(intent, 0)) {
+                      if (ri.activityInfo.packageName == packageName) continue
+                      m[ri.loadLabel(pm).toString()] = ri.activityInfo.packageName
+                  }
+                  apps = m
+              }
+
+              // ---------- слово активации ----------
+
+              private fun startWake() {
+                  try {
+                      wake = PorcupineManager.Builder()
+                          .setAccessKey(prefs.getString("pv", "") ?: "")
+                          .setKeyword(Porcupine.BuiltInKeyword.JARVIS)
+                          .setSensitivity(0.7f)
+                          .build(applicationContext, PorcupineManagerCallback { _ -> main.post { onWake() } })
+                      wake?.start()
+                      setStatus("Скажи: Джарвис")
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "Ошибка ключа Picovoice: " + e.message, Toast.LENGTH_LONG).show()
+                      main.postDelayed({ stopSelf() }, 3000)
+                  }
+              }
+
+              private fun onWake() {
+                  if (busy) return
+                  busy = true
+                  try {
+                      wake?.stop()
+                  } catch (e: Exception) {
+                  }
+                  tts?.stop()
+                  setStatus("Слушаю...")
+                  main.removeCallbacks(safety)
+                  main.postDelayed(safety, 20000)
+                  main.postDelayed({ if (busy) listen() }, 300)
+              }
+
+              private fun finishCycle() {
+                  main.removeCallbacks(safety)
+                  recognizer?.destroy()
+                  recognizer = null
+                  busy = false
+                  try {
+                      wake?.start()
+                  } catch (e: Exception) {
+                  }
+                  setStatus("Скажи: Джарвис")
+              }
+
+              // ---------- распознавание команды ----------
+
+              private fun listen() {
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      speak("На телефоне нет распознавания речи")
+                      return
+                  }
+                  recognizer?.destroy()
+                  val r = SpeechRecognizer.createSpeechRecognizer(this)
+                  recognizer = r
+                  r.setRecognitionListener(object : RecognitionListener {
+                      override fun onReadyForSpeech(params: Bundle?) {}
+                      override fun onBeginningOfSpeech() {}
+                      override fun onRmsChanged(rmsdB: Float) {}
+                      override fun onBufferReceived(buffer: ByteArray?) {}
+                      override fun onEndOfSpeech() {}
+                      override fun onPartialResults(partialResults: Bundle?) {}
+                      override fun onEvent(eventType: Int, params: Bundle?) {}
+
+                      override fun onError(error: Int) {
+                          if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                              finishCycle()
+                          } else {
+                              speak("Не получилось распознать речь, код " + error)
+                          }
+                      }
+
+                      override fun onResults(results: Bundle?) {
+                          val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                          if (text.isNullOrBlank()) finishCycle() else handle(text)
+                      }
+                  })
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU")
+                  i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                  i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                  r.startListening(i)
+              }
+
+              private fun handle(text: String) {
+                  main.removeCallbacks(safety)
+                  setStatus("Ты: " + text)
+                  val m = Regex("^(открой|открыть|запусти|запустить)\\s+(.+)$").find(text.trim().lowercase())
+                  if (m != null) {
+                      val pkg = findApp(m.groupValues[2].trim())
+                      if (pkg != null && launch(pkg)) {
+                          speak("Открываю")
+                          return
+                      }
+                  }
+                  Thread { ask(text) }.start()
+              }
+
+              // ---------- умные ответы (Claude) ----------
+
+              private fun ask(text: String) {
+                  val key = prefs.getString("claude", "") ?: ""
+                  try {
+                      val model = (prefs.getString("model", "") ?: "").ifBlank { "claude-sonnet-5-5" }
+                      val msgs = JSONArray()
+                      for ((role, content) in history) {
+                          msgs.put(JSONObject().put("role", role).put("content", content))
+                      }
+                      msgs.put(JSONObject().put("role", "user").put("content", text))
+
+                      var reply = ""
+                      for (round in 0 until 4) {
+                          val body = JSONObject()
+                              .put("model", model)
+                              .put("max_tokens", 700)
+                              .put("system", systemPrompt())
+                              .put("tools", tools())
+                              .put("messages", msgs)
+                          val content = post(key, body).getJSONArray("content")
+                          msgs.put(JSONObject().put("role", "assistant").put("content", content))
+
+                          val results = JSONArray()
+                          val sb = StringBuilder()
+                          for (i in 0 until content.length()) {
+                              val b = content.getJSONObject(i)
+                              val type = b.optString("type")
+                              if (type == "text") {
+                                  sb.append(b.optString("text"))
+                              } else if (type == "tool_use") {
+                                  val app = b.getJSONObject("input").optString("app")
+                                  val ok = onMain {
+                                      val pkg = findApp(app)
+                                      pkg != null && launch(pkg)
+                                  }
+                                  results.put(
+                                      JSONObject()
+                                          .put("type", "tool_result")
+                                          .put("tool_use_id", b.getString("id"))
+                                          .put("content", if (ok) "Приложение открыто" else "Такого приложения нет")
+                                  )
+                              }
+                          }
+                          reply = sb.toString()
+                          if (results.length() == 0) break
+                          msgs.put(JSONObject().put("role", "user").put("content", results))
+                      }
+
+                      val answer = reply.ifBlank { "Готово." }
+                      history.add(Pair("user", text))
+                      history.add(Pair("assistant", answer))
+                      while (history.size > 20) {
+                          history.removeAt(0)
+                          history.removeAt(0)
+                      }
+                      main.post { speak(answer) }
+                  } catch (e: Exception) {
+                      val msg = "Ошибка связи с Клодом. " + (e.message ?: "").take(80)
+                      main.post { speak(msg) }
+                  }
+              }
+
+              private fun systemPrompt(): String {
+                  val names = apps.keys.sorted().take(250).joinToString(", ")
+                  val now = SimpleDateFormat("EEEE, d MMMM yyyy, HH:mm", Locale("ru")).format(Date())
+                  return "Ты — Джарвис, умный голосовой ассистент на телефоне Android. " +
+                      "Твои ответы озвучиваются вслух, поэтому пиши по-русски, коротко и разговорно: " +
+                      "одно-три предложения, без markdown, списков, эмодзи и ссылок. " +
+                      "Если просят рассказать подробнее, говори подробнее, но простой живой речью. " +
+                      "Отвечай по существу, как очень умный и дружелюбный помощник. " +
+                      "Если пользователь просит открыть приложение, вызови инструмент open_app " +
+                      "с точным названием из списка установленных приложений. " +
+                      "Установленные приложения: " + names + ". " +
+                      "Сейчас: " + now + "."
+              }
+
+              private fun tools(): JSONArray {
+                  val props = JSONObject().put(
+                      "app",
+                      JSONObject().put("type", "string")
+                          .put("description", "Точное название приложения из списка установленных")
+                  )
+                  val schema = JSONObject()
+                      .put("type", "object")
+                      .put("properties", props)
+                      .put("required", JSONArray().put("app"))
+                  return JSONArray().put(
+                      JSONObject()
+                          .put("name", "open_app")
+                          .put("description", "Открыть установленное на телефоне приложение по названию")
+                          .put("input_schema", schema)
+                  )
+              }
+
+              private fun post(key: String, body: JSONObject): JSONObject {
+                  val c = URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection
+                  c.requestMethod = "POST"
+                  c.connectTimeout = 15000
+                  c.readTimeout = 60000
+                  c.doOutput = true
+                  c.setRequestProperty("x-api-key", key)
+                  c.setRequestProperty("anthropic-version", "2023-06-01")
+                  c.setRequestProperty("content-type", "application/json")
+                  c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                  val code = c.responseCode
+                  val stream = if (code in 200..299) c.inputStream else c.errorStream
+                  val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                  if (code !in 200..299) throw RuntimeException("HTTP " + code + " " + text.take(150))
+                  return JSONObject(text)
+              }
+
+              private fun <T> onMain(f: () -> T): T {
+                  val task = FutureTask(Callable { f() })
+                  main.post(task)
+                  return task.get()
+              }
+
+              // ---------- голос ----------
+
+              private fun speak(t: String) {
+                  setStatus("Джарвис: " + t)
+                  main.removeCallbacks(safety)
+                  main.postDelayed(safety, 90000)
+                  if (!ttsReady) {
+                      finishCycle()
+                      return
+                  }
+                  tts?.speak(t, TextToSpeech.QUEUE_FLUSH, null, "u" + System.nanoTime())
+              }
+
+              // ---------- открытие приложений ----------
+
+              private fun findApp(name: String): String? {
+                  val n = name.lowercase().trim().removeSuffix(".")
+                  if (n.isEmpty()) return null
+                  apps.entries.firstOrNull { it.key.lowercase() == n }?.let { return it.value }
+                  if (n.length >= 3) {
+                      apps.entries.firstOrNull { it.key.lowercase().contains(n) }?.let { return it.value }
+                  }
+                  apps.entries.firstOrNull { it.key.length >= 3 && n.contains(it.key.lowercase()) }?.let { return it.value }
+                  return null
+              }
+
+              private fun launch(pkg: String): Boolean {
+                  val intent = packageManager.getLaunchIntentForPackage(pkg) ?: return false
+                  intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+                  if (!Settings.canDrawOverlays(this)) {
+                      // без разрешения "поверх окон" Android может не дать открыть приложение из фона,
+                      // поэтому показываем уведомление, на которое достаточно нажать
+                      val pi = PendingIntent.getActivity(
+                          this, 2, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                      )
+                      val n = Notification.Builder(this, "jarvis_open")
+                          .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                          .setContentTitle("Открыть приложение")
+                          .setContentText("Нажми, чтобы открыть")
+                          .setContentIntent(pi)
+                          .setAutoCancel(true)
+                          .build()
+                      getSystemService(NotificationManager::class.java).notify(2, n)
+                      return true
+                  }
+
+                  // крошечное окно поверх экрана даёт право запускать приложения из фона
+                  var overlay: View? = null
+                  try {
+                      val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                      val v = View(this)
+                      v.setBackgroundColor(Color.BLACK)
+                      val lp = WindowManager.LayoutParams(
+                          1, 1,
+                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                          PixelFormat.TRANSLUCENT
+                      )
+                      lp.gravity = Gravity.TOP or Gravity.START
+                      wm.addView(v, lp)
+                      overlay = v
+                  } catch (e: Exception) {
+                  }
+
+                  try {
+                      startActivity(intent)
+                  } catch (e: Exception) {
+                      return false
+                  }
+
+                  overlay?.let { v ->
+                      main.postDelayed({
+                          try {
+                              (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(v)
+                          } catch (e: Exception) {
+                          }
+                      }, 2000)
+                  }
+                  return true
+              }
+          }
+          JARVIS_EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Prepare APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk Jarvis.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Jarvis-apk
+          path: Jarvis.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: jarvis-${{ github.run_number }}
+          name: Jarvis ${{ github.run_number }}
+          files: Jarvis.apk
